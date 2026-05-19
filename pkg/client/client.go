@@ -2,10 +2,12 @@ package client
 
 import (
 	"bufio"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
 
+	"custom-email-protocol/pkg/common"
 	"custom-email-protocol/pkg/pow"
 	"custom-email-protocol/pkg/protocol"
 )
@@ -13,18 +15,42 @@ import (
 // Client represents an email client
 type Client struct {
 	proofWork *pow.ProofOfWork
+	tlsConfig *tls.Config
 }
 
 // New creates a new client instance
-func New() *Client {
+func New(tlsConfig *tls.Config) *Client {
 	return &Client{
 		proofWork: pow.New(2),
+		tlsConfig: tlsConfig,
 	}
 }
 
 // SendEmail sends an email through the protocol
-func (c *Client) SendEmail(serverAddr, from, to, subject, body string) error {
-	conn, err := net.Dial("tcp", serverAddr)
+func (c *Client) SendEmail(serverAddr, from, to, subject, body string, attachments map[string]string) error {
+	// Discover server if not provided
+	if serverAddr == "" {
+		toAddr, err := common.ParseEmailAddress(to)
+		if err != nil {
+			return err
+		}
+		
+		serverAddr, err = common.LookupServer(toAddr.Domain)
+		if err != nil {
+			return fmt.Errorf("failed to discover server for %s: %v", toAddr.Domain, err)
+		}
+		fmt.Printf("Discovered server for %s: %s\n", toAddr.Domain, serverAddr)
+	}
+
+	var conn net.Conn
+	var err error
+
+	if c.tlsConfig != nil {
+		conn, err = tls.Dial("tcp", serverAddr, c.tlsConfig)
+	} else {
+		conn, err = net.Dial("tcp", serverAddr)
+	}
+
 	if err != nil {
 		return fmt.Errorf("failed to connect: %v", err)
 	}
@@ -76,6 +102,14 @@ func (c *Client) SendEmail(serverAddr, from, to, subject, body string) error {
 		return err
 	}
 
+	// Step 3.5: Fetch Public Key (Optional/Automatic)
+	publicKey, err := c.FetchPublicKey(conn, reader, to)
+	if err != nil {
+		fmt.Printf("Warning: Could not fetch public key for %s: %v\n", to, err)
+	} else if publicKey != "" {
+		fmt.Printf("Fetched public key for %s: %s...\n", to, publicKey[:10])
+	}
+
 	// Step 4: Send DATA
 	if err := protocol.SendMessage(conn, protocol.Message{Type: protocol.DATA}); err != nil {
 		return err
@@ -87,9 +121,10 @@ func (c *Client) SendEmail(serverAddr, from, to, subject, body string) error {
 
 	// Step 5: Send email content
 	if err := protocol.SendMessage(conn, protocol.Message{
-		Type:    protocol.EMAIL_CONTENT,
-		Subject: subject,
-		Body:    body,
+		Type:        protocol.EMAIL_CONTENT,
+		Subject:     subject,
+		Body:        body,
+		Attachments: attachments,
 	}); err != nil {
 		return err
 	}
@@ -118,6 +153,32 @@ func (c *Client) SendEmail(serverAddr, from, to, subject, body string) error {
 	}
 
 	return nil
+}
+
+// FetchPublicKey requests a user's public key from the server
+func (c *Client) FetchPublicKey(conn net.Conn, reader *bufio.Reader, address string) (string, error) {
+	if err := protocol.SendMessage(conn, protocol.Message{
+		Type:    protocol.GET_KEY,
+		Address: address,
+	}); err != nil {
+		return "", err
+	}
+
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+
+	var response protocol.Message
+	if err := json.Unmarshal([]byte(line), &response); err != nil {
+		return "", err
+	}
+
+	if response.Type != protocol.PUB_KEY {
+		return "", fmt.Errorf("expected PUB_KEY, got %s (message: %s)", response.Type, response.Message)
+	}
+
+	return response.PublicKey, nil
 }
 
 // expectOK reads a response and expects an OK message

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/tls"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"custom-email-protocol/pkg/client"
@@ -13,15 +15,27 @@ import (
 
 func main() {
 	// Initialize storage
-	store := storage.NewMemoryStorage()
+	dbPath := "demo.db"
+	os.Remove(dbPath) // Clean start for demo
+	store, err := storage.NewSQLiteStorage(dbPath)
+	if err != nil {
+		log.Fatal("Failed to initialize SQLite storage:", err)
+	}
+	defer store.Close()
 
-	// Create default users
-	store.CreateUser("alice", "localhost")
-	store.CreateUser("bob", "localhost")
-	store.CreateUser("charlie", "localhost")
+	// Generate TLS config for server
+	serverTLS, err := GenerateSelfSignedCert()
+	if err != nil {
+		log.Fatal("Failed to generate server TLS cert:", err)
+	}
 
-	// Start server
-	srv := server.New(":8025", "localhost", store)
+	// Create default users with dummy public keys
+	store.CreateUser("alice", "localhost", "ALICE-PUB-KEY-ABC-123")
+	store.CreateUser("bob", "localhost", "BOB-PUB-KEY-XYZ-789")
+	store.CreateUser("charlie", "localhost", "CHARLIE-PUB-KEY-QWE-456")
+
+	// Start server with TLS
+	srv := server.New(":8025", "localhost", store, serverTLS)
 	go func() {
 		if err := srv.Start(); err != nil {
 			log.Fatal("Failed to start server:", err)
@@ -36,19 +50,24 @@ func main() {
 	time.Sleep(100 * time.Millisecond)
 
 	// Demo: Send some test emails
-	fmt.Println("Sending test emails...")
+	fmt.Println("Sending test emails via TLS...")
 
-	cli := client.New()
+	// Client TLS config (skip verification for self-signed certs)
+	clientTLS := &tls.Config{InsecureSkipVerify: true}
+	cli := client.New(clientTLS)
 
-	// Send email from alice to bob
-	if err := cli.SendEmail("localhost:8025", "alice@localhost", "bob@localhost",
-		"Hello Bob", "This is a test message from Alice!"); err != nil {
+	// Send email from alice to bob (automatic discovery)
+	attachments := map[string]string{
+		"hello.txt": "SGVsbG8gZnJvbSBhbiBhdHRhY2htZW50IQ==", // "Hello from an attachment!" in base64
+	}
+	if err := cli.SendEmail("", "alice@localhost", "bob@localhost",
+		"Hello Bob", "This is a test message from Alice!", attachments); err != nil {
 		log.Printf("Failed to send email: %v", err)
 	}
 
-	// Send email from bob to alice
-	if err := cli.SendEmail("localhost:8025", "bob@localhost", "alice@localhost",
-		"Re: Hello Bob", "Hi Alice! Thanks for your message."); err != nil {
+	// Send email from bob to alice (automatic discovery)
+	if err := cli.SendEmail("", "bob@localhost", "alice@localhost",
+		"Re: Hello Bob", "Hi Alice! Thanks for your message.", nil); err != nil {
 		log.Printf("Failed to send email: %v", err)
 	}
 
@@ -61,7 +80,15 @@ func main() {
 	for i, email := range emails {
 		fmt.Printf("%d. From: %s, Subject: %s, Time: %s\n",
 			i+1, email.From, email.Subject, email.Time.Format("2006-01-02 15:04:05"))
-		fmt.Printf("   Body: %s\n\n", email.Body)
+		fmt.Printf("   Body: %s\n", email.Body)
+		if len(email.Attachments) > 0 {
+			fmt.Printf("   Attachments: ")
+			for name := range email.Attachments {
+				fmt.Printf("%s ", name)
+			}
+			fmt.Println()
+		}
+		fmt.Println()
 	}
 
 	fmt.Println("--- Alice's Inbox ---")
@@ -69,7 +96,15 @@ func main() {
 	for i, email := range emails {
 		fmt.Printf("%d. From: %s, Subject: %s, Time: %s\n",
 			i+1, email.From, email.Subject, email.Time.Format("2006-01-02 15:04:05"))
-		fmt.Printf("   Body: %s\n\n", email.Body)
+		fmt.Printf("   Body: %s\n", email.Body)
+		if len(email.Attachments) > 0 {
+			fmt.Printf("   Attachments: ")
+			for name := range email.Attachments {
+				fmt.Printf("%s ", name)
+			}
+			fmt.Println()
+		}
+		fmt.Println()
 	}
 
 	// Keep server running for a bit then exit

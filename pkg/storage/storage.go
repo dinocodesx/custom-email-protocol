@@ -17,26 +17,29 @@ var (
 
 // Email represents an email message
 type Email struct {
-	ID      string    `json:"id"`
-	From    string    `json:"from"`
-	To      string    `json:"to"`
-	Subject string    `json:"subject"`
-	Body    string    `json:"body"`
-	Time    time.Time `json:"time"`
-	Status  string    `json:"status"`
+	ID          string            `json:"id"`
+	From        string            `json:"from"`
+	To          string            `json:"to"`
+	Subject     string            `json:"subject"`
+	Body        string            `json:"body"`
+	Attachments map[string]string `json:"attachments,omitempty"`
+	Time        time.Time         `json:"time"`
+	Status      string            `json:"status"`
 }
 
 // User represents a user account
 type User struct {
-	Username string
-	Domain   string
-	Created  time.Time
+	Username  string
+	Domain    string
+	PublicKey string
+	Created   time.Time
 }
 
 // Storage interface defines the storage operations
 type Storage interface {
-	CreateUser(username, domain string) error
+	CreateUser(username, domain, publicKey string) error
 	UserExists(username, domain string) bool
+	GetUser(username, domain string) (*User, error)
 	StoreEmail(email Email) error
 	GetEmails(username, domain string) []Email
 }
@@ -57,7 +60,7 @@ func NewMemoryStorage() *MemoryStorage {
 }
 
 // CreateUser creates a new user
-func (ms *MemoryStorage) CreateUser(username, domain string) error {
+func (ms *MemoryStorage) CreateUser(username, domain, publicKey string) error {
 	ms.mutex.Lock()
 	defer ms.mutex.Unlock()
 
@@ -70,9 +73,10 @@ func (ms *MemoryStorage) CreateUser(username, domain string) error {
 	}
 
 	ms.users[domain][username] = &User{
-		Username: username,
-		Domain:   domain,
-		Created:  time.Now(),
+		Username:  username,
+		Domain:    domain,
+		PublicKey: publicKey,
+		Created:   time.Now(),
 	}
 
 	return nil
@@ -88,6 +92,19 @@ func (ms *MemoryStorage) UserExists(username, domain string) bool {
 		return userExists
 	}
 	return false
+}
+
+// GetUser retrieves a user
+func (ms *MemoryStorage) GetUser(username, domain string) (*User, error) {
+	ms.mutex.RLock()
+	defer ms.mutex.RUnlock()
+
+	if domainUsers, exists := ms.users[domain]; exists {
+		if user, userExists := domainUsers[username]; userExists {
+			return user, nil
+		}
+	}
+	return nil, ErrUserNotFound
 }
 
 // StoreEmail stores an email

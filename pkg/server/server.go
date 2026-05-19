@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -21,27 +22,41 @@ type Server struct {
 	domain    string
 	storage   storage.Storage
 	proofWork *pow.ProofOfWork
+	tlsConfig *tls.Config
 }
 
 // New creates a new server instance
-func New(address, domain string, store storage.Storage) *Server {
+func New(address, domain string, store storage.Storage, tlsConfig *tls.Config) *Server {
 	return &Server{
 		address:   address,
 		domain:    domain,
 		storage:   store,
 		proofWork: pow.New(2), // Require 2 leading zeros
+		tlsConfig: tlsConfig,
 	}
 }
 
 // Start starts the server and listens for incoming connections
 func (s *Server) Start() error {
-	listener, err := net.Listen("tcp", s.address)
+	var listener net.Listener
+	var err error
+
+	if s.tlsConfig != nil {
+		listener, err = tls.Listen("tcp", s.address, s.tlsConfig)
+	} else {
+		listener, err = net.Listen("tcp", s.address)
+	}
+
 	if err != nil {
 		return fmt.Errorf("failed to start server: %v", err)
 	}
 	defer listener.Close()
 
-	log.Printf("Server listening on %s for domain %s", s.address, s.domain)
+	mode := "plain-text"
+	if s.tlsConfig != nil {
+		mode = "TLS"
+	}
+	log.Printf("Server listening on %s for domain %s (Mode: %s)", s.address, s.domain, mode)
 
 	for {
 		conn, err := listener.Accept()
@@ -54,11 +69,18 @@ func (s *Server) Start() error {
 	}
 }
 
+// ConnectionState maintains the state of a protocol session
+type serverConnectionState struct {
+	protocol.ConnectionState
+	Attachments map[string]string
+}
+
 // handleConnection handles an individual client connection
 func (s *Server) handleConnection(conn net.Conn) {
 	defer conn.Close()
 
-	state := &protocol.ConnectionState{Step: "HELLO"}
+	state := &serverConnectionState{}
+	state.Step = "HELLO"
 	reader := bufio.NewReader(conn)
 
 	log.Printf("New connection from %s", conn.RemoteAddr())
@@ -100,16 +122,18 @@ func (s *Server) handleConnection(conn net.Conn) {
 }
 
 // handleMessage routes messages based on the current connection state
-func (s *Server) handleMessage(conn net.Conn, msg *protocol.Message, state *protocol.ConnectionState) bool {
+func (s *Server) handleMessage(conn net.Conn, msg *protocol.Message, state *serverConnectionState) bool {
 	switch state.Step {
 	case "HELLO":
-		return s.handleHello(conn, msg, state)
+		return s.handleHello(conn, msg, &state.ConnectionState)
 	case "MAIL_FROM":
-		return s.handleMailFrom(conn, msg, state)
+		return s.handleMailFrom(conn, msg, &state.ConnectionState)
 	case "MAIL_TO":
-		return s.handleMailTo(conn, msg, state)
+		return s.handleMailTo(conn, msg, &state.ConnectionState)
+	case "GET_KEY":
+		return s.handleGetKey(conn, msg, &state.ConnectionState)
 	case "DATA":
-		return s.handleData(conn, msg, state)
+		return s.handleData(conn, msg, &state.ConnectionState)
 	case "RECEIVING_DATA":
 		return s.handleReceivingData(conn, msg, state)
 	default:
@@ -190,9 +214,40 @@ func (s *Server) handleMailTo(conn net.Conn, msg *protocol.Message, state *proto
 
 	state.To = msg.Address
 	state.ProofWork = msg.ProofWork
-	state.Step = "DATA"
+	state.Step = "GET_KEY" // Allow GET_KEY or DATA next
 
 	return protocol.SendMessage(conn, protocol.Message{Type: protocol.OK}) == nil
+}
+
+func (s *Server) handleGetKey(conn net.Conn, msg *protocol.Message, state *protocol.ConnectionState) bool {
+	if msg.Type == protocol.DATA {
+		// Client skipped GET_KEY and went straight to DATA
+		return s.handleData(conn, msg, state)
+	}
+
+	if msg.Type != protocol.GET_KEY {
+		protocol.SendError(conn, "Expected GET_KEY or DATA", 400)
+		return false
+	}
+
+	addr, err := common.ParseEmailAddress(msg.Address)
+	if err != nil {
+		protocol.SendError(conn, "Invalid address format", 400)
+		return false
+	}
+
+	user, err := s.storage.GetUser(addr.Username, addr.Domain)
+	if err != nil {
+		protocol.SendError(conn, "User not found", 404)
+		return false
+	}
+
+	state.Step = "DATA"
+
+	return protocol.SendMessage(conn, protocol.Message{
+		Type:      protocol.PUB_KEY,
+		PublicKey: user.PublicKey,
+	}) == nil
 }
 
 func (s *Server) handleData(conn net.Conn, msg *protocol.Message, state *protocol.ConnectionState) bool {
@@ -205,10 +260,11 @@ func (s *Server) handleData(conn net.Conn, msg *protocol.Message, state *protoco
 	return protocol.SendMessage(conn, protocol.Message{Type: protocol.OK}) == nil
 }
 
-func (s *Server) handleReceivingData(conn net.Conn, msg *protocol.Message, state *protocol.ConnectionState) bool {
+func (s *Server) handleReceivingData(conn net.Conn, msg *protocol.Message, state *serverConnectionState) bool {
 	if msg.Type == protocol.EMAIL_CONTENT {
 		state.Subject = msg.Subject
 		state.Body = msg.Body
+		state.Attachments = msg.Attachments
 
 		return protocol.SendMessage(conn, protocol.Message{
 			Type:    protocol.OK,
@@ -237,15 +293,16 @@ func (s *Server) handleReceivingData(conn net.Conn, msg *protocol.Message, state
 }
 
 // processEmail processes and stores the email
-func (s *Server) processEmail(state *protocol.ConnectionState) error {
+func (s *Server) processEmail(state *serverConnectionState) error {
 	email := storage.Email{
-		ID:      fmt.Sprintf("%d", time.Now().UnixNano()),
-		From:    state.From,
-		To:      state.To,
-		Subject: state.Subject,
-		Body:    state.Body,
-		Time:    time.Now(),
-		Status:  "delivered",
+		ID:          fmt.Sprintf("%d", time.Now().UnixNano()),
+		From:        state.From,
+		To:          state.To,
+		Subject:     state.Subject,
+		Body:        state.Body,
+		Attachments: state.Attachments,
+		Time:        time.Now(),
+		Status:      "delivered",
 	}
 
 	return s.storage.StoreEmail(email)
