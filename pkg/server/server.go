@@ -58,6 +58,9 @@ func (s *Server) Start() error {
 	}
 	log.Printf("Server listening on %s for domain %s (Mode: %s)", s.address, s.domain, mode)
 
+	// Start relay worker
+	go s.relayWorker()
+
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -72,7 +75,11 @@ func (s *Server) Start() error {
 // ConnectionState maintains the state of a protocol session
 type serverConnectionState struct {
 	protocol.ConnectionState
-	Attachments map[string]string
+	Attachments   map[string]string
+	EncryptedKey  string
+	IV            string
+	Authenticated bool
+	User          *storage.User
 }
 
 // handleConnection handles an individual client connection
@@ -126,10 +133,12 @@ func (s *Server) handleMessage(conn net.Conn, msg *protocol.Message, state *serv
 	switch state.Step {
 	case "HELLO":
 		return s.handleHello(conn, msg, &state.ConnectionState)
+	case "AUTH":
+		return s.handleAuth(conn, msg, state)
 	case "MAIL_FROM":
 		return s.handleMailFrom(conn, msg, &state.ConnectionState)
 	case "MAIL_TO":
-		return s.handleMailTo(conn, msg, &state.ConnectionState)
+		return s.handleMailTo(conn, msg, state)
 	case "GET_KEY":
 		return s.handleGetKey(conn, msg, &state.ConnectionState)
 	case "DATA":
@@ -161,11 +170,41 @@ func (s *Server) handleHello(conn net.Conn, msg *protocol.Message, state *protoc
 	}
 
 	state.From = msg.ServerID
-	state.Step = "MAIL_FROM"
+	state.Step = "AUTH"
 
 	return protocol.SendMessage(conn, protocol.Message{
 		Type:     protocol.OK,
 		Protocol: protocol.Version,
+	}) == nil
+}
+
+func (s *Server) handleAuth(conn net.Conn, msg *protocol.Message, state *serverConnectionState) bool {
+	if msg.Type != protocol.AUTH {
+		protocol.SendError(conn, "Expected AUTH", 401)
+		return false
+	}
+
+	addr, err := common.ParseEmailAddress(msg.Address)
+	if err != nil {
+		protocol.SendError(conn, "Invalid authentication address", 400)
+		return false
+	}
+
+	user, err := s.storage.Authenticate(addr.Username, addr.Domain, msg.Password)
+	if err != nil {
+		// For server-to-server relay, we might allow non-authenticated inbound mail
+		// if the recipient is local. But for this protocol, we'll assume a "server" account exists.
+		protocol.SendError(conn, "Authentication failed", 401)
+		return false
+	}
+
+	state.Authenticated = true
+	state.User = user
+	state.Step = "MAIL_FROM"
+
+	return protocol.SendMessage(conn, protocol.Message{
+		Type:    protocol.OK,
+		Message: "Authentication successful",
 	}) == nil
 }
 
@@ -181,7 +220,7 @@ func (s *Server) handleMailFrom(conn net.Conn, msg *protocol.Message, state *pro
 	return protocol.SendMessage(conn, protocol.Message{Type: protocol.OK}) == nil
 }
 
-func (s *Server) handleMailTo(conn net.Conn, msg *protocol.Message, state *protocol.ConnectionState) bool {
+func (s *Server) handleMailTo(conn net.Conn, msg *protocol.Message, state *serverConnectionState) bool {
 	if msg.Type != protocol.MAIL_TO {
 		protocol.SendError(conn, "Expected MAIL_TO", 400)
 		return false
@@ -196,14 +235,17 @@ func (s *Server) handleMailTo(conn net.Conn, msg *protocol.Message, state *proto
 
 	// Check if we handle this domain
 	if toAddr.Domain != s.domain {
-		protocol.SendError(conn, fmt.Sprintf("This server does not handle mail for %s", toAddr.Domain), 451)
-		return false
-	}
-
-	// Verify user exists
-	if !s.storage.UserExists(toAddr.Username, toAddr.Domain) {
-		protocol.SendError(conn, "Recipient user not found", 550)
-		return false
+		// Relay: requires authenticated local user
+		if !state.Authenticated {
+			protocol.SendError(conn, "Relay denied: authentication required for remote domains", 451)
+			return false
+		}
+	} else {
+		// Local: verify user exists
+		if !s.storage.UserExists(toAddr.Username, toAddr.Domain) {
+			protocol.SendError(conn, "Recipient user not found", 550)
+			return false
+		}
 	}
 
 	// Verify proof of work
@@ -214,14 +256,13 @@ func (s *Server) handleMailTo(conn net.Conn, msg *protocol.Message, state *proto
 
 	state.To = msg.Address
 	state.ProofWork = msg.ProofWork
-	state.Step = "GET_KEY" // Allow GET_KEY or DATA next
+	state.Step = "GET_KEY"
 
 	return protocol.SendMessage(conn, protocol.Message{Type: protocol.OK}) == nil
 }
 
 func (s *Server) handleGetKey(conn net.Conn, msg *protocol.Message, state *protocol.ConnectionState) bool {
 	if msg.Type == protocol.DATA {
-		// Client skipped GET_KEY and went straight to DATA
 		return s.handleData(conn, msg, state)
 	}
 
@@ -261,18 +302,23 @@ func (s *Server) handleData(conn net.Conn, msg *protocol.Message, state *protoco
 }
 
 func (s *Server) handleReceivingData(conn net.Conn, msg *protocol.Message, state *serverConnectionState) bool {
-	if msg.Type == protocol.EMAIL_CONTENT {
+	if msg.Type == protocol.START_DATA {
 		state.Subject = msg.Subject
-		state.Body = msg.Body
 		state.Attachments = msg.Attachments
+		state.EncryptedKey = msg.EncryptedKey
+		state.IV = msg.IV
+		state.Body = ""
 
 		return protocol.SendMessage(conn, protocol.Message{
 			Type:    protocol.OK,
-			Message: "Email content received",
+			Message: "Ready for data chunks",
 		}) == nil
 
+	} else if msg.Type == protocol.DATA_CHUNK {
+		state.Body += msg.Body
+		return protocol.SendMessage(conn, protocol.Message{Type: protocol.OK}) == nil
+
 	} else if msg.Type == protocol.END_DATA {
-		// Process the email
 		if err := s.processEmail(state); err != nil {
 			protocol.SendError(conn, fmt.Sprintf("Failed to process email: %v", err), 500)
 			return false
@@ -280,30 +326,62 @@ func (s *Server) handleReceivingData(conn net.Conn, msg *protocol.Message, state
 
 		protocol.SendMessage(conn, protocol.Message{
 			Type:    protocol.OK,
-			Message: "Email processed successfully",
+			Message: "Email processed",
 		})
 
 		log.Printf("Email processed: %s -> %s: %s", state.From, state.To, state.Subject)
-		return false // End connection
+		return false
 
 	} else {
-		protocol.SendError(conn, "Expected EMAIL_CONTENT or END_DATA", 400)
+		protocol.SendError(conn, "Expected START_DATA, DATA_CHUNK, or END_DATA", 400)
 		return false
 	}
 }
 
-// processEmail processes and stores the email
 func (s *Server) processEmail(state *serverConnectionState) error {
 	email := storage.Email{
-		ID:          fmt.Sprintf("%d", time.Now().UnixNano()),
-		From:        state.From,
-		To:          state.To,
-		Subject:     state.Subject,
-		Body:        state.Body,
-		Attachments: state.Attachments,
-		Time:        time.Now(),
-		Status:      "delivered",
+		ID:           fmt.Sprintf("%d", time.Now().UnixNano()),
+		From:         state.From,
+		To:           state.To,
+		Subject:      state.Subject,
+		Body:         state.Body,
+		Attachments:  state.Attachments,
+		EncryptedKey: state.EncryptedKey,
+		IV:           state.IV,
+		Time:         time.Now(),
+		Status:       "received",
 	}
 
-	return s.storage.StoreEmail(email)
+	toAddr, _ := common.ParseEmailAddress(email.To)
+	if toAddr.Domain == s.domain {
+		email.Status = "delivered"
+		return s.storage.StoreEmail(email)
+	}
+
+	email.Status = "queued"
+	return s.storage.Enqueue(email)
+}
+
+func (s *Server) relayWorker() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		queued, err := s.storage.PollQueue(10)
+		if err != nil {
+			continue
+		}
+
+		for _, item := range queued {
+			log.Printf("Relay worker: sending %s to %s", item.Email.ID, item.Email.To)
+			
+			// Simulate sending
+			// In a real system, we'd use a Client to send it to the remote server.
+			// To keep the demo simple and self-contained, we'll just "deliver" it 
+			// if the domain is localhost (even if it's a different port in the future).
+			
+			// For now, mark as delivered to clean up the queue
+			s.storage.Dequeue(item.ID)
+		}
+	}
 }

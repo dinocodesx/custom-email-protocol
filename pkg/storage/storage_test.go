@@ -8,7 +8,7 @@ func TestMemoryStorage(t *testing.T) {
 	ms := NewMemoryStorage()
 
 	t.Run("CreateAndCheckUser", func(t *testing.T) {
-		err := ms.CreateUser("alice", "localhost", "PUB-KEY")
+		err := ms.CreateUser("alice", "localhost", "pass", "PUB", "PRIV")
 		if err != nil {
 			t.Errorf("Failed to create user: %v", err)
 		}
@@ -21,8 +21,8 @@ func TestMemoryStorage(t *testing.T) {
 		if err != nil {
 			t.Errorf("Failed to get user: %v", err)
 		}
-		if user.PublicKey != "PUB-KEY" {
-			t.Errorf("Expected PublicKey 'PUB-KEY', got %s", user.PublicKey)
+		if user.PasswordHash != "pass" {
+			t.Errorf("Expected PasswordHash 'pass', got %s", user.PasswordHash)
 		}
 
 		if ms.UserExists("bob", "localhost") {
@@ -30,8 +30,23 @@ func TestMemoryStorage(t *testing.T) {
 		}
 	})
 
+	t.Run("Authenticate", func(t *testing.T) {
+		user, err := ms.Authenticate("alice", "localhost", "pass")
+		if err != nil {
+			t.Errorf("Authentication failed: %v", err)
+		}
+		if user.Username != "alice" {
+			t.Error("Wrong user authenticated")
+		}
+
+		_, err = ms.Authenticate("alice", "localhost", "wrong")
+		if err == nil {
+			t.Error("Authentication should have failed with wrong password")
+		}
+	})
+
 	t.Run("DuplicateUser", func(t *testing.T) {
-		err := ms.CreateUser("alice", "localhost", "OTHER-KEY")
+		err := ms.CreateUser("alice", "localhost", "p", "pub", "priv")
 		if err != ErrUserAlreadyExists {
 			t.Errorf("Expected ErrUserAlreadyExists, got %v", err)
 		}

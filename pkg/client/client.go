@@ -27,7 +27,7 @@ func New(tlsConfig *tls.Config) *Client {
 }
 
 // SendEmail sends an email through the protocol
-func (c *Client) SendEmail(serverAddr, from, to, subject, body string, attachments map[string]string) error {
+func (c *Client) SendEmail(serverAddr, from, to, subject, body, password string, attachments map[string]string) error {
 	// Discover server if not provided
 	if serverAddr == "" {
 		toAddr, err := common.ParseEmailAddress(to)
@@ -72,6 +72,19 @@ func (c *Client) SendEmail(serverAddr, from, to, subject, body string, attachmen
 		return err
 	}
 
+	// Step 1.5: AUTH
+	if err := protocol.SendMessage(conn, protocol.Message{
+		Type:     protocol.AUTH,
+		Address:  from,
+		Password: password,
+	}); err != nil {
+		return err
+	}
+
+	if err := c.expectOK(reader, "AUTH"); err != nil {
+		return err
+	}
+
 	// Step 2: Send MAIL_FROM
 	if err := protocol.SendMessage(conn, protocol.Message{
 		Type:    protocol.MAIL_FROM,
@@ -102,12 +115,26 @@ func (c *Client) SendEmail(serverAddr, from, to, subject, body string, attachmen
 		return err
 	}
 
-	// Step 3.5: Fetch Public Key (Optional/Automatic)
-	publicKey, err := c.FetchPublicKey(conn, reader, to)
+	// Step 3.5: Fetch Public Key
+	pubKeyPEM, err := c.FetchPublicKey(conn, reader, to)
 	if err != nil {
-		fmt.Printf("Warning: Could not fetch public key for %s: %v\n", to, err)
-	} else if publicKey != "" {
-		fmt.Printf("Fetched public key for %s: %s...\n", to, publicKey[:10])
+		return fmt.Errorf("failed to fetch public key: %v", err)
+	}
+
+	// Step 3.6: Perform End-to-End Encryption (E2EE)
+	aesKey, err := common.GenerateAESKey()
+	if err != nil {
+		return err
+	}
+
+	encryptedBody, iv, err := common.EncryptAES([]byte(body), aesKey)
+	if err != nil {
+		return err
+	}
+
+	encryptedKey, err := common.EncryptWithPublicKey(aesKey, pubKeyPEM)
+	if err != nil {
+		return err
 	}
 
 	// Step 4: Send DATA
@@ -119,18 +146,39 @@ func (c *Client) SendEmail(serverAddr, from, to, subject, body string, attachmen
 		return err
 	}
 
-	// Step 5: Send email content
+	// Step 5: Start Data (Metadata)
 	if err := protocol.SendMessage(conn, protocol.Message{
-		Type:        protocol.EMAIL_CONTENT,
-		Subject:     subject,
-		Body:        body,
-		Attachments: attachments,
+		Type:         protocol.START_DATA,
+		Subject:      subject,
+		Attachments:  attachments,
+		EncryptedKey: encryptedKey,
+		IV:           iv,
 	}); err != nil {
 		return err
 	}
 
-	if err := c.expectOK(reader, "EMAIL_CONTENT"); err != nil {
+	if err := c.expectOK(reader, "START_DATA"); err != nil {
 		return err
+	}
+
+	// Step 5.5: Send Data Chunks (64KB each)
+	chunkSize := 64 * 1024
+	for i := 0; i < len(encryptedBody); i += chunkSize {
+		end := i + chunkSize
+		if end > len(encryptedBody) {
+			end = len(encryptedBody)
+		}
+		
+		if err := protocol.SendMessage(conn, protocol.Message{
+			Type: protocol.DATA_CHUNK,
+			Body: encryptedBody[i:end],
+		}); err != nil {
+			return err
+		}
+
+		if err := c.expectOK(reader, "DATA_CHUNK"); err != nil {
+			return err
+		}
 	}
 
 	// Step 6: End data

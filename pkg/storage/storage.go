@@ -17,31 +17,51 @@ var (
 
 // Email represents an email message
 type Email struct {
-	ID          string            `json:"id"`
-	From        string            `json:"from"`
-	To          string            `json:"to"`
-	Subject     string            `json:"subject"`
-	Body        string            `json:"body"`
-	Attachments map[string]string `json:"attachments,omitempty"`
-	Time        time.Time         `json:"time"`
-	Status      string            `json:"status"`
+	ID           string            `json:"id"`
+	From         string            `json:"from"`
+	To           string            `json:"to"`
+	Subject      string            `json:"subject"`
+	Body         string            `json:"body"`
+	Attachments  map[string]string `json:"attachments,omitempty"`
+	EncryptedKey string            `json:"encrypted_key,omitempty"`
+	IV           string            `json:"iv,omitempty"`
+	Time         time.Time         `json:"time"`
+	Status       string            `json:"status"`
 }
 
 // User represents a user account
 type User struct {
-	Username  string
-	Domain    string
-	PublicKey string
-	Created   time.Time
+	Username     string
+	Domain       string
+	PasswordHash string
+	PublicKey    string
+	PrivateKey   string // Store for demo client convenience
+	Created      time.Time
+}
+
+// QueuedEmail represents an email in the outgoing relay queue
+type QueuedEmail struct {
+	ID        int
+	Email     Email
+	Attempts  int
+	LastError string
+	NextRetry time.Time
 }
 
 // Storage interface defines the storage operations
 type Storage interface {
-	CreateUser(username, domain, publicKey string) error
+	CreateUser(username, domain, password, publicKey, privateKey string) error
 	UserExists(username, domain string) bool
 	GetUser(username, domain string) (*User, error)
+	Authenticate(username, domain, password string) (*User, error)
 	StoreEmail(email Email) error
 	GetEmails(username, domain string) []Email
+	
+	// Queuing
+	Enqueue(email Email) error
+	Dequeue(id int) error
+	UpdateQueue(id int, lastError string, nextRetry time.Time) error
+	PollQueue(limit int) ([]QueuedEmail, error)
 }
 
 // MemoryStorage implements Storage interface with in-memory storage
@@ -60,7 +80,7 @@ func NewMemoryStorage() *MemoryStorage {
 }
 
 // CreateUser creates a new user
-func (ms *MemoryStorage) CreateUser(username, domain, publicKey string) error {
+func (ms *MemoryStorage) CreateUser(username, domain, password, publicKey, privateKey string) error {
 	ms.mutex.Lock()
 	defer ms.mutex.Unlock()
 
@@ -73,10 +93,12 @@ func (ms *MemoryStorage) CreateUser(username, domain, publicKey string) error {
 	}
 
 	ms.users[domain][username] = &User{
-		Username:  username,
-		Domain:    domain,
-		PublicKey: publicKey,
-		Created:   time.Now(),
+		Username:     username,
+		Domain:       domain,
+		PasswordHash: password, // Simplified for demo
+		PublicKey:    publicKey,
+		PrivateKey:   privateKey,
+		Created:      time.Now(),
 	}
 
 	return nil
@@ -105,6 +127,20 @@ func (ms *MemoryStorage) GetUser(username, domain string) (*User, error) {
 		}
 	}
 	return nil, ErrUserNotFound
+}
+
+// Authenticate verifies user credentials
+func (ms *MemoryStorage) Authenticate(username, domain, password string) (*User, error) {
+	user, err := ms.GetUser(username, domain)
+	if err != nil {
+		return nil, err
+	}
+
+	if user.PasswordHash != password {
+		return nil, errors.New("invalid password")
+	}
+
+	return user, nil
 }
 
 // StoreEmail stores an email
@@ -137,3 +173,11 @@ func (ms *MemoryStorage) GetEmails(username, domain string) []Email {
 	
 	return copyEmails
 }
+
+// Queuing (Simplified for MemoryStorage)
+func (ms *MemoryStorage) Enqueue(email Email) error { return nil }
+func (ms *MemoryStorage) Dequeue(id int) error     { return nil }
+func (ms *MemoryStorage) UpdateQueue(id int, lastError string, nextRetry time.Time) error {
+	return nil
+}
+func (ms *MemoryStorage) PollQueue(limit int) ([]QueuedEmail, error) { return nil, nil }
